@@ -81,6 +81,7 @@ trait ManagesGitWorkingTree
         $untrackedBackup = null;
 
         try {
+        try {
             $this->runProcess(['git', '-C', $repoPath, 'reset', '--hard', 'origin/'.$branch], $output);
         } catch (ProcessFailedException $exception) {
             $paths = $this->extractUntrackedOverwritePaths($exception);
@@ -101,8 +102,9 @@ trait ManagesGitWorkingTree
         if ($forceClean) {
             $this->runProcess($this->gitCleanCommand($project, $repoPath, false), $output);
         }
-
-        $this->restorePreservedPaths($repoPath, $preservePath, $output);
+        } finally {
+            $this->restorePreservedPaths($repoPath, $preservePath, $output);
+        }
 
         if ($untrackedBackup) {
             if ($forceClean) {
@@ -205,6 +207,7 @@ trait ManagesGitWorkingTree
             return null;
         }
 
+        $this->prunePreserveSnapshots($project, $repoPath, $output);
         $base = storage_path('app/deploy-preserve/'.$project->id.'/'.now()->format('Ymd_His'));
         if (! is_dir($base) && ! mkdir($base, 0775, true) && ! is_dir($base)) {
             $output[] = 'Unable to create preserve directory: '.$base;
@@ -222,10 +225,116 @@ trait ManagesGitWorkingTree
         foreach ($matches as $relative) {
             $source = $repoPath.DIRECTORY_SEPARATOR.$relative;
             $destination = $base.DIRECTORY_SEPARATOR.$relative;
+            if (! file_exists($source) && ! is_link($source)) {
+                continue; // already moved with a parent path
+            }
+            $destinationDir = dirname($destination);
+            if (! is_dir($destinationDir)) {
+                mkdir($destinationDir, 0775, true);
+            }
+
+            // Move, do not copy: same filesystem means no extra disk space and no
+            // window where a full disk leaves a half-written copy.
+            if (@rename($source, $destination)) {
+                continue;
+            }
+
+            $needed = $this->preservePathSize($source);
+            $free = @disk_free_space($destinationDir);
+            if ($free !== false && $needed * 1.2 > $free) {
+                $this->restorePreservedPaths($repoPath, $base, $output);
+                throw new \RuntimeException('Not enough free disk space to preserve '.$relative.' ('.round($needed / 1048576).' MB needed). Deploy aborted before reset.');
+            }
             $this->copyPath($source, $destination);
         }
 
         return $base;
+    }
+
+    private function preservePathSize(string $path): int
+    {
+        if (is_link($path) || is_file($path)) {
+            return (int) @filesize($path);
+        }
+
+        $size = 0;
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS)
+        );
+        foreach ($iterator as $item) {
+            if ($item->isFile()) {
+                $size += (int) $item->getSize();
+            }
+        }
+
+        return $size;
+    }
+
+    /**
+     * A snapshot left behind means an earlier deploy died between move-out and
+     * move-back, so it may hold the only copy of runtime files. Put back every
+     * entry that is missing from the working tree, then drop the snapshot.
+     */
+    private function prunePreserveSnapshots(Project $project, string $repoPath, array &$output): void
+    {
+        $root = storage_path('app/deploy-preserve/'.$project->id);
+        if (! is_dir($root)) {
+            return;
+        }
+
+        $dirs = glob($root.DIRECTORY_SEPARATOR.'*', GLOB_ONLYDIR) ?: [];
+        rsort($dirs); // newest first, so the latest copy wins
+        foreach ($dirs as $dir) {
+            $this->restoreMissingEntries($dir, $repoPath);
+            $this->removePreserveTree($dir);
+            $output[] = 'Recovered and removed leftover preserve snapshot: '.basename($dir);
+        }
+    }
+
+    private function restoreMissingEntries(string $source, string $target): void
+    {
+        foreach (scandir($source) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $from = $source.DIRECTORY_SEPARATOR.$entry;
+            $to = $target.DIRECTORY_SEPARATOR.$entry;
+            if (! file_exists($to) && ! is_link($to)) {
+                if (! is_dir($target)) {
+                    mkdir($target, 0775, true);
+                }
+                if (! @rename($from, $to)) {
+                    $this->copyPath($from, $to);
+                }
+            } elseif (is_dir($from) && ! is_link($from) && is_dir($to) && ! is_link($to)) {
+                $this->restoreMissingEntries($from, $to);
+            }
+        }
+    }
+
+    private function removePreserveTree(string $path): void
+    {
+        if (is_link($path) || is_file($path)) {
+            @unlink($path);
+
+            return;
+        }
+        if (! is_dir($path)) {
+            return;
+        }
+
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($iterator as $item) {
+            if ($item->isDir() && ! $item->isLink()) {
+                @rmdir($item->getPathname());
+            } else {
+                @unlink($item->getPathname());
+            }
+        }
+        @rmdir($path);
     }
 
     private function restorePreservedPaths(string $repoPath, ?string $preservePath, array &$output): void
@@ -234,32 +343,46 @@ trait ManagesGitWorkingTree
             return;
         }
 
-        $iterator = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($preservePath, \FilesystemIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::SELF_FIRST
-        );
-
-        foreach ($iterator as $item) {
-            $relative = $iterator->getSubPathname();
-            $relative = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $relative);
-            $target = $repoPath.DIRECTORY_SEPARATOR.$relative;
-
-            if ($item->isDir()) {
-                if (! is_dir($target)) {
-                    mkdir($target, 0775, true);
-                }
-
+        foreach (scandir($preservePath) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
                 continue;
             }
-
-            $targetDir = dirname($target);
-            if (! is_dir($targetDir)) {
-                mkdir($targetDir, 0775, true);
-            }
-            copy($item->getPathname(), $target);
+            $this->movePreservedEntry($preservePath.DIRECTORY_SEPARATOR.$entry, $repoPath.DIRECTORY_SEPARATOR.$entry);
         }
 
+        $this->removePreserveTree($preservePath);
         $output[] = 'Restored preserved paths.';
+    }
+
+    private function movePreservedEntry(string $source, string $target): void
+    {
+        $sourceIsDir = is_dir($source) && ! is_link($source);
+
+        if ($sourceIsDir && is_dir($target) && ! is_link($target)) {
+            // Directory exists in the new release: merge entry by entry.
+            foreach (scandir($source) ?: [] as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                $this->movePreservedEntry($source.DIRECTORY_SEPARATOR.$entry, $target.DIRECTORY_SEPARATOR.$entry);
+            }
+
+            return;
+        }
+
+        if (file_exists($target) || is_link($target)) {
+            $this->removePreserveTree($target);
+        }
+        $targetDir = dirname($target);
+        if (! is_dir($targetDir)) {
+            mkdir($targetDir, 0775, true);
+        }
+
+        if (@rename($source, $target)) {
+            return;
+        }
+
+        $this->copyPath($source, $target);
     }
 
     /**
