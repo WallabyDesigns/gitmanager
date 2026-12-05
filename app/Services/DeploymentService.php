@@ -688,8 +688,11 @@ class DeploymentService
                 }
 
                 $preservePath = $this->snapshotPreservePaths($project, $repoPath, $output);
-                $this->runProcess(['git', '-C', $repoPath, 'reset', '--hard', $toHash], $output);
-                $this->restorePreservedPaths($repoPath, $preservePath, $output);
+                try {
+                    $this->runProcess(['git', '-C', $repoPath, 'reset', '--hard', $toHash], $output);
+                } finally {
+                    $this->restorePreservedPaths($repoPath, $preservePath, $output);
+                }
 
                 $ftpPlan = $this->planFtpOnlyDependencySync($project, $executionPath, $output);
 
